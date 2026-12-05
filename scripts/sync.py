@@ -513,49 +513,90 @@ def transcribe(url, api_key, directory):
     return '\n\n'.join(texts)
 
 
+def deepseek_budgets(text_length):
+    """Dynamic output token budget (primary, retry) scaled by transcript length."""
+    if text_length <= 5000:
+        return (2000, 3000)
+    if text_length <= 15000:
+        return (3000, 4500)
+    if text_length <= 30000:
+        return (4000, 6000)
+    return (5000, 7500)
+
+
 def deepseek(text, key):
-    model = os.getenv('DEEPSEEK_MODEL','deepseek-flash')
-    def completion(content, instruction):
+    model = os.getenv('DEEPSEEK_MODEL', 'deepseek-flash')
+    budgets = deepseek_budgets(len(text))
+
+    def completion(content, instruction, token_budgets=budgets):
         # Outline extraction does not need reasoning. Explicitly disable the
         # provider's default thinking mode so it cannot consume the output budget.
-        for budget in (8192, 16384):
-            response = requests.post('https://api.deepseek.com/chat/completions',
-                headers={'Authorization':'Bearer '+key},json={'model':model,'messages':[
-                    {'role':'system','content':instruction},{'role':'user','content':content}],
-                    'thinking':{'type':'disabled'},'max_tokens':budget,'stream':False},timeout=(20,300))
+        for index, budget in enumerate(token_budgets):
+            response = requests.post(
+                'https://api.deepseek.com/chat/completions',
+                headers={'Authorization': 'Bearer ' + key},
+                json={
+                    'model': model,
+                    'messages': [
+                        {'role': 'system', 'content': instruction},
+                        {'role': 'user', 'content': content},
+                    ],
+                    'thinking': {'type': 'disabled'},
+                    'max_tokens': budget,
+                    'stream': False,
+                },
+                timeout=(20, 300),
+            )
             check_response(response, 'deepseek_outline')
             body = response.json()
             result = body['choices'][0]
             reason = result.get('finish_reason')
-            usage = body.get('usage',{})
-            print(f'DeepSeek: model={model}, thinking=disabled, finish_reason={reason}, '
-                  f'output_tokens={usage.get("completion_tokens")}, budget={budget}',flush=True)
-            if reason == 'length' and budget == 8192:
-                print('DeepSeek: output reached budget, retry once with 16384 tokens',flush=True)
+            usage = body.get('usage', {})
+            print(
+                f'DeepSeek: model={model}, thinking=disabled, finish_reason={reason}, '
+                f'output_tokens={usage.get("completion_tokens")}, budget={budget}',
+                flush=True,
+            )
+            if reason == 'length' and index + 1 < len(token_budgets):
+                next_budget = token_budgets[index + 1]
+                print(f'DeepSeek: output reached budget, retry once with {next_budget} tokens', flush=True)
                 continue
             if reason != 'stop':
                 raise ValueError(f'DeepSeek output incomplete: finish_reason={reason}, budget={budget}')
             answer = result['message'].get('content')
-            if not isinstance(answer,str) or not answer.strip():
+            if not isinstance(answer, str) or not answer.strip():
                 raise ValueError('DeepSeek returned empty outline')
             return answer
-    chunks = [text[i:i+16000] for i in range(0,len(text),16000)]
-    if len(chunks)>1:
-        chunks = [completion(c,'根据播客逐字稿提炼中文要点，保留事实、分歧与关键数字，不补充外部知识。') for c in chunks]
-    source='\n\n'.join(chunks)
-    instruction='将播客内容整理为中文Markdown大纲。唯一的#总标题为第一层；##主要分支为第二层，每个分支必须有###具体要点第三层，必要时用####第四层。所有叶节点必须在第三或第四层，不跳级，不超过四层。每行必须是#、##、###或####加空格及标题，不使用代码围栏、列表符号、正文段落或开场说明；忠于原文，不编造。'
-    content=source
+
+    # Keep normal podcasts single-pass (<=48k chars ≈ 2.5-3h) to avoid double token spend.
+    chunks = [text[i:i + 48000] for i in range(0, len(text), 48000)]
+    if len(chunks) > 1:
+        chunks = [
+            completion(c, '根据播客逐字稿提炼精炼中文要点，保留事实、分歧与关键数字，不补充外部知识。', (2000, 3000))
+            for c in chunks
+        ]
+    source = '\n\n'.join(chunks)
+    instruction = (
+        '将播客内容一次整理为精炼的中文Markdown大纲。'
+        '唯一的#总标题为第一层；##主要分支为第二层，每个分支必须有###具体要点第三层，必要时用####第四层。'
+        '所有叶节点必须在第三或第四层，不跳级，不超过四层。'
+        '每行必须是#、##、###或####加空格及简短要点标题，控制篇幅不展开长句复述，'
+        '不使用代码围栏、列表符号、正文段落或开场说明；忠于原文，不编造。'
+    )
+    content = source
     for attempt in range(2):
-        output=completion(content,instruction)
+        output = completion(content, instruction)
         try:
-            output=normalize_new_outline(output)
+            output = normalize_new_outline(output)
             validate_new_outline(output)
             return output
         except ValueError as error:
-            if attempt:raise
-            print(f'DeepSeek: invalid outline format ({error}); one format correction requested',flush=True)
-            instruction+=' 上次格式不合格：'+str(error)+'。请根据逐字稿修正所附大纲，保留事实，不丢弃要点。'
-            content=source+'\n\n<outline_to_correct>\n'+output+'\n</outline_to_correct>'
+            if attempt:
+                raise
+            print(f'DeepSeek: invalid outline format ({error}); one format correction requested', flush=True)
+            instruction += ' 上次格式不合格：' + str(error) + '。请仅修正所附大纲的标题层级与格式，保留全部事实要点，不要删减内容。'
+            # Avoid resending the full transcript during format-only correction.
+            content = '<outline_to_correct>\n' + output + '\n</outline_to_correct>'
 
 
 def normalize_new_outline(markdown):

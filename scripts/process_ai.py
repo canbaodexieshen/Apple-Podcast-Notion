@@ -1,6 +1,28 @@
 """Process saved Apple episodes without fetching Apple account data."""
 import argparse
+import os
+import re
 from sync import Notion, required, text_value, run_ai, safe_error
+
+
+def episode_date(page):
+    """Prefer 最近收听时间; fall back to 发布时间 when empty."""
+    props = page.get('properties', {})
+    listened = (props.get('最近收听时间', {}).get('date') or {}).get('start') or ''
+    if listened:
+        return listened
+    return (props.get('发布时间', {}).get('date') or {}).get('start') or ''
+
+
+def filter_pages_by_since(pages, since_date):
+    since = (since_date or '').strip()
+    if not since:
+        return pages
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', since):
+        raise ValueError('AI_SINCE_DATE must be YYYY-MM-DD')
+    matched = [p for p in pages if episode_date(p)[:10] >= since]
+    print(f'AI filter: since_date={since}, matched {len(matched)} episodes (from {len(pages)})', flush=True)
+    return matched
 
 
 def main():
@@ -8,7 +30,8 @@ def main():
     required('SILICONFLOW_API_KEY');required('DEEPSEEK_API_KEY')
     notion=Notion();notion.prepare()
     pages=list(notion.index('Episode','Eid').values())
-    pages.sort(key=lambda p:(p['properties'].get('最近收听时间',{}).get('date') or {}).get('start',''),reverse=True)
+    pages=filter_pages_by_since(pages,os.getenv('AI_SINCE_DATE',''))
+    pages.sort(key=episode_date,reverse=True)
     synced=[(page,{'id':text_value(page,'Eid').removeprefix('apple:'),
         'attributes':{'assetUrl':text_value(page,'音频'),'name':text_value(page,'标题')}}) for page in pages]
     failures=run_ai(notion,synced)

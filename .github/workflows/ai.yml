@@ -1,6 +1,17 @@
 name: Transcribe podcasts and generate mindmaps
 on:
   workflow_dispatch:
+    inputs:
+      since_date:
+        description: '起始日期过滤（可选，如 2026-09-01；优先最近收听时间，为空看发布时间）'
+        required: false
+        default: ''
+        type: string
+      max_episodes:
+        description: '本次最多处理集数（可选，留空沿用默认 3）'
+        required: false
+        default: ''
+        type: string
   workflow_run:
     workflows: ['Sync podcast data and progress']
     types: [completed]
@@ -21,7 +32,8 @@ jobs:
       SILICONFLOW_API_KEY: ${{ secrets.SILICONFLOW_API_KEY }}
       DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
       DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL || 'deepseek-flash' }}
-      AI_MAX_EPISODES: ${{ vars.AI_MAX_EPISODES || '3' }}
+      AI_MAX_EPISODES: ${{ inputs.max_episodes || vars.AI_MAX_EPISODES || '3' }}
+      AI_SINCE_DATE: ${{ inputs.since_date || '' }}
     steps:
       - uses: actions/checkout@v4
         with:

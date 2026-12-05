@@ -194,14 +194,14 @@ class AITests(unittest.TestCase):
         self.assertEqual(sync.deepseek('文字','secret'),'# 要点\n## 分支\n### 细节')
         payload=post.call_args.kwargs['json']
         self.assertEqual(payload['thinking'],{'type':'disabled'})
-        self.assertEqual(payload['max_tokens'],8192)
+        self.assertEqual(payload['max_tokens'],2000)
 
     @patch('sync.requests.post')
     def test_length_retries_once_with_larger_budget(self, post):
         post.side_effect=[self.response('length'),self.response()]
         sync.deepseek('文字','secret')
         self.assertEqual(post.call_count,2)
-        self.assertEqual(post.call_args.kwargs['json']['max_tokens'],16384)
+        self.assertEqual(post.call_args.kwargs['json']['max_tokens'],3000)
 
     @patch('sync.requests.post')
     def test_content_filter_has_precise_reason_and_no_retry(self, post):

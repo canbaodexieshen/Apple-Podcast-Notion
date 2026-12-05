@@ -190,4 +190,53 @@ class AudioFallbackAndRetryTests(unittest.TestCase):
         )
 
 
+class TokenBudgetAndBackfillTests(unittest.TestCase):
+    def test_dynamic_deepseek_budgets_scale_by_transcript_length(self):
+        self.assertEqual(sync.deepseek_budgets(4000), (2000, 3000))
+        self.assertEqual(sync.deepseek_budgets(10000), (3000, 4500))
+        self.assertEqual(sync.deepseek_budgets(25000), (4000, 6000))
+        self.assertEqual(sync.deepseek_budgets(35000), (5000, 7500))
+
+    @patch('sync.requests.post')
+    def test_long_podcast_under_48k_runs_single_pass(self, post):
+        post.return_value = Mock(ok=True, json=lambda: {
+            'choices': [{'finish_reason': 'stop', 'message': {'content': '# 总结\n## 分支\n### 事实'}}]
+        })
+        sync.deepseek('字' * 35000, 'key')
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args.kwargs['json']['max_tokens'], 5000)
+
+    @patch('sync.requests.post')
+    def test_format_correction_does_not_resend_full_transcript(self, post):
+        def resp(text):
+            return Mock(ok=True, json=lambda: {'choices': [{'finish_reason': 'stop', 'message': {'content': text}}]})
+        post.side_effect = [resp('# 总结\n## 太浅'), resp('# 总结\n## 分支\n### 事实')]
+        sync.deepseek('非常长的原始逐字稿内容UNIQUE_MARKER', 'key')
+        self.assertEqual(post.call_count, 2)
+        retry_user_content = post.call_args_list[1].kwargs['json']['messages'][1]['content']
+        self.assertNotIn('UNIQUE_MARKER', retry_user_content)
+        self.assertIn('<outline_to_correct>', retry_user_content)
+
+    def test_since_date_prefers_recent_listened_then_falls_back_to_release_date(self):
+        import process_ai
+        def ep(eid, listened='', released=''):
+            props = {}
+            if listened:
+                props['最近收听时间'] = {'type': 'date', 'date': {'start': listened}}
+            if released:
+                props['发布时间'] = {'type': 'date', 'date': {'start': released}}
+            return {'id': eid, 'properties': props}
+        pages = [
+            ep('listened_new', listened='2026-09-15T10:00:00Z', released='2026-01-01T00:00:00Z'),
+            ep('listened_old', listened='2026-08-20T10:00:00Z', released='2026-10-01T00:00:00Z'),
+            ep('released_new_only', released='2026-09-01T00:00:00Z'),
+            ep('released_old_only', released='2026-08-31T23:59:59Z'),
+            ep('no_dates'),
+        ]
+        matched = process_ai.filter_pages_by_since(pages, '2026-09-01')
+        self.assertEqual([p['id'] for p in matched], ['listened_new', 'released_new_only'])
+        with self.assertRaises(ValueError):
+            process_ai.filter_pages_by_since(pages, '2026/09/01')
+
+
 if __name__=='__main__':unittest.main()
