@@ -1,8 +1,9 @@
 """Native Notion tabs, self-contained Markmap uploads, and safe legacy migration."""
 import hashlib
 import json
+import re
 from pathlib import Path
-from urllib.parse import urlsplit, unquote
+from urllib.parse import urlsplit, unquote, parse_qsl, urlencode, urlunsplit
 import requests
 
 TAB_NAMES = ('ShowNotes', '脑图', '语音转文字', '音频')
@@ -21,9 +22,49 @@ def plain(block):
                    for x in block.get(block['type'],{}).get('rich_text',[]))
 
 
+TIMESTAMP_LINE_RE = re.compile(r'^(\[(?:(\d{1,2}):)?(\d{2}):(\d{2})\])(?:\s+(.*))?$', re.S)
+
+
 def text_block(text):
     from sync import rich
     return {'object':'block','type':'paragraph','paragraph':{'rich_text':rich(text)}}
+
+
+def timestamp_url(episode_url, seconds):
+    parts = urlsplit(str(episode_url or '').strip())
+    if parts.scheme != 'https' or not parts.hostname:
+        return ''
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'r']
+    query.append(('r', str(max(0, int(seconds)))))
+    return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def transcript_blocks(content, episode_url=''):
+    from sync import rich
+    paragraphs = [p.strip() for p in str(content or '').split('\n\n') if p.strip()]
+    if not paragraphs:
+        return [text_block(content)]
+    blocks = []
+    for paragraph in paragraphs:
+        match = TIMESTAMP_LINE_RE.match(paragraph)
+        if not match:
+            blocks.append(text_block(paragraph))
+            continue
+        label = match[1]
+        hours = int(match[2] or 0)
+        minutes = int(match[3])
+        secs = int(match[4])
+        body = match[5] or ''
+        link = timestamp_url(episode_url, hours * 3600 + minutes * 60 + secs)
+        if not link:
+            blocks.append(text_block(paragraph))
+            continue
+        runs = [{'type': 'text', 'text': {'content': label, 'link': {'url': link}}}]
+        if body:
+            runs.append({'type': 'text', 'text': {'content': ' '}})
+            runs.extend(rich(body))
+        blocks.append({'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': runs}})
+    return blocks
 
 
 def restore_utf8_outline(value):
@@ -146,8 +187,8 @@ def replace_tab(notion,tab,new_blocks):
             payload.pop('type',None)  # Notion update schemas infer the file source type.
         notion.call('PATCH','blocks/'+old[0]['id'],{kind:payload})
     else:
-        if new_blocks:
-            notion.call('PATCH','blocks/'+tab['id']+'/children',{'children':new_blocks})
+        for offset in range(0, len(new_blocks), 100):
+            notion.call('PATCH','blocks/'+tab['id']+'/children',{'children':new_blocks[offset:offset+100]})
         for block in old:
             notion.call('DELETE','blocks/'+block['id'])
 
@@ -194,12 +235,14 @@ def get_transcript(notion,page):
     return ''
 
 
-def set_content(notion,page,name,content,language=None):
+def set_content(notion,page,name,content,language=None,episode_url=''):
     tabs=migrate(notion,page)
     if language=='audio':
         blocks=[{'object':'block','type':'audio','audio':{'type':'external','external':{'url':content}}}]
     elif name=='脑图':
         blocks=[upload_html(notion,content)]
+    elif name=='语音转文字':
+        blocks=transcript_blocks(content,episode_url)
     else:
         blocks=[text_block(content)]
     replace_tab(notion,tabs[name],blocks)

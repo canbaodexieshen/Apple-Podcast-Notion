@@ -33,7 +33,8 @@ def main():
     pages=filter_pages_by_since(pages,os.getenv('AI_SINCE_DATE',''))
     pages.sort(key=episode_date,reverse=True)
     synced=[(page,{'id':text_value(page,'Eid').removeprefix('apple:'),
-        'attributes':{'assetUrl':text_value(page,'音频'),'name':text_value(page,'标题')}}) for page in pages]
+        'attributes':{'assetUrl':text_value(page,'音频'),'name':text_value(page,'标题'),
+                      'url':(page['properties'].get('链接',{}).get('url') or '')}}) for page in pages]
     failures=run_ai(notion,synced)
     blocked=getattr(notion,'_last_ai_stats',{}).get('blocked',0)
     if failures and blocked:

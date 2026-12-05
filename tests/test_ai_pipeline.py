@@ -239,4 +239,67 @@ class TokenBudgetAndBackfillTests(unittest.TestCase):
             process_ai.filter_pages_by_since(pages, '2026/09/01')
 
 
+class TimestampedTranscriptTests(unittest.TestCase):
+    def test_silence_split_picks_natural_pauses_and_respects_hard_cap(self):
+        # 5-minute clip with natural silences near 72s, 148s, 226s.
+        splits = sync.choose_split_points(300.0, [20.0, 72.4, 110.0, 148.2, 226.0, 290.0])
+        self.assertEqual(splits, [72.4, 148.2, 226.0])
+        # No silences at all -> falls back to hard cap at 180s.
+        self.assertEqual(sync.choose_split_points(400.0, []), [180.0, 360.0])
+        # Short clip <= 105s -> single segment, no splits.
+        self.assertEqual(sync.choose_split_points(90.0, [45.0]), [])
+
+    def test_format_timestamp_mmss_and_hhmmss(self):
+        self.assertEqual(sync.format_timestamp(0), '[00:00]')
+        self.assertEqual(sync.format_timestamp(74.4), '[01:14]')
+        self.assertEqual(sync.format_timestamp(3665), '[01:01:05]')
+
+    @patch('sync.requests.post')
+    @patch('sync.segment_audio')
+    @patch('sync.download_audio')
+    def test_transcribe_prefixes_timestamps_and_keeps_emojis(self, download, segment, post):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            p0 = folder / 'part-0000.wav'
+            p1 = folder / 'part-0001.wav'
+            p0.write_bytes(b'RIFF0')
+            p1.write_bytes(b'RIFF1')
+            segment.return_value = [(0.0, p0), (74.0, p1)]
+            post.side_effect = [
+                Mock(ok=True, json=lambda: {'text': '🎼用声音碰撞世界，生动活泼。'}),
+                Mock(ok=True, json=lambda: {'text': '第二段内容。'}),
+            ]
+            result = sync.transcribe('https://publisher.example/audio', 'key', folder)
+        self.assertEqual(result, '[00:00] 🎼用声音碰撞世界，生动活泼。\n\n[01:14] 第二段内容。')
+
+    def test_transcript_blocks_attach_apple_timestamp_links_and_preserve_emojis(self):
+        import presentation
+        ep_url = 'https://podcasts.apple.com/cn/podcast/show/id1573189055?i=1000647526227'
+        content = '[00:00] 🎼用声音碰撞世界。\n\n[01:14] 第二段内容。\n\n[01:01:05] 第三段内容。'
+        blocks = presentation.transcript_blocks(content, ep_url)
+        self.assertEqual(len(blocks), 3)
+        self.assertEqual(blocks[0]['paragraph']['rich_text'][0]['text']['content'], '[00:00]')
+        self.assertEqual(blocks[0]['paragraph']['rich_text'][0]['text']['link']['url'], ep_url + '&r=0')
+        self.assertIn('🎼用声音碰撞世界。', presentation.plain(blocks[0]))
+        self.assertEqual(blocks[1]['paragraph']['rich_text'][0]['text']['link']['url'], ep_url + '&r=74')
+        self.assertEqual(blocks[2]['paragraph']['rich_text'][0]['text']['link']['url'], ep_url + '&r=3665')
+        # Without episode URL, degrades cleanly to plain text timestamp paragraphs.
+        plain_blocks = presentation.transcript_blocks(content, '')
+        self.assertEqual(len(plain_blocks), 3)
+        self.assertNotIn('link', plain_blocks[0]['paragraph']['rich_text'][0]['text'])
+
+    def test_replace_tab_batches_more_than_100_transcript_blocks(self):
+        import presentation
+        from test_presentation import MemoryNotion
+        n = MemoryNotion()
+        tab = n.add('root', {'type': 'paragraph', 'paragraph': {'rich_text': sync.rich('语音转文字')}})
+        blocks = [presentation.text_block(f'[{i // 60:02d}:{i % 60:02d}] 第{i}段') for i in range(125)]
+        with patch.object(n, 'call', wraps=n.call) as call:
+            presentation.replace_tab(n, tab, blocks)
+        appends = [c for c in call.call_args_list if c.args[:2] == ('PATCH', f"blocks/{tab['id']}/children")]
+        self.assertEqual([len(c.args[2]['children']) for c in appends], [100, 25])
+        self.assertEqual(len(n.contents[tab['id']]), 125)
+
+
 if __name__=='__main__':unittest.main()

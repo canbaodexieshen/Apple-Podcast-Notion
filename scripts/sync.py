@@ -337,7 +337,7 @@ class Notion:
         index[key] = page
         return page
 
-    def section(self, page, title, content, language=None):
+    def section(self, page, title, content, language=None, episode_url=''):
         from presentation import LEGACY, set_content, set_mindmap
         if title == 'Apple Podcasts · 内容大纲':
             return  # Stored inside the Markmap HTML, not as a separate section.
@@ -346,7 +346,7 @@ class Notion:
         name=LEGACY.get(title)
         if not name:
             raise ValueError('Unknown managed section: '+title)
-        return set_content(self,page,name,content,language)
+        return set_content(self,page,name,content,language,episode_url=episode_url)
 
 
 def cover_url(attrs):
@@ -489,27 +489,103 @@ def download_audio(url, audio):
             time.sleep(2)
 
 
+def format_timestamp(seconds):
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f'[{hours:02d}:{minutes:02d}:{secs:02d}]' if hours else f'[{minutes:02d}:{secs:02d}]'
+
+
+def detect_silence_points(audio):
+    """Run ffmpeg silencedetect and return (duration_seconds, silence_midpoints)."""
+    result = subprocess.run(
+        ['ffmpeg', '-nostdin', '-i', str(audio), '-af', 'silencedetect=noise=-30dB:d=0.4', '-f', 'null', '-'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors='replace', timeout=900,
+    )
+    stderr = result.stderr if isinstance(result.stderr, str) else ''
+    dur_match = re.search(r'Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)', stderr)
+    duration = (
+        int(dur_match[1]) * 3600 + int(dur_match[2]) * 60 + float(dur_match[3])
+        if dur_match else 0.0
+    )
+    midpoints = []
+    start = None
+    for line in stderr.splitlines():
+        m_start = re.search(r'silence_start:\s*([0-9.]+)', line)
+        if m_start:
+            start = float(m_start[1])
+            continue
+        m_end = re.search(r'silence_end:\s*([0-9.]+)', line)
+        if m_end:
+            end = float(m_end[1])
+            midpoints.append((start + end) / 2.0 if start is not None else end)
+            start = None
+    return duration, sorted(midpoints)
+
+
+def choose_split_points(duration, silence_midpoints, min_seg=55.0, target=75.0, max_seg=180.0):
+    """Choose natural pause cut points around 60-90s, with a hard cap at max_seg."""
+    splits = []
+    cursor = 0.0
+    while duration - cursor > target + 30.0:
+        low = cursor + min_seg
+        high = min(cursor + max_seg, duration - 20.0)
+        if high <= low:
+            break
+        candidates = [t for t in silence_midpoints if low <= t <= high]
+        chosen = min(candidates, key=lambda t: abs(t - (cursor + target))) if candidates else high
+        splits.append(round(chosen, 2))
+        cursor = chosen
+    return splits
+
+
+def segment_audio(audio, directory):
+    """Slice audio at silence boundaries and return list of (start_seconds, wav_path)."""
+    duration, silences = detect_silence_points(audio)
+    if duration > 0:
+        splits = choose_split_points(duration, silences)
+        starts = [0.0] + splits
+        cmd = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(audio), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
+               '-c:a', 'pcm_s16le', '-f', 'segment', '-reset_timestamps', '1']
+        if splits:
+            cmd += ['-segment_times', ','.join(str(t) for t in splits)]
+        else:
+            cmd += ['-segment_time', '1200']
+        cmd.append(str(directory / 'part-%04d.wav'))
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900)
+        parts = sorted(directory.glob('part-*.wav'))
+        return [(starts[i] if i < len(starts) else starts[-1], part) for i, part in enumerate(parts)]
+    # Fallback when duration is unavailable (e.g. mocked ffmpeg or streaming container).
+    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(audio), '-map', '0:a:0', '-ac', '1', '-ar', '16000',
+                    '-c:a', 'pcm_s16le', '-f', 'segment', '-segment_time', '1200', str(directory / 'part-%04d.wav')],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900)
+    parts = sorted(directory.glob('part-*.wav'))
+    return [(i * 1200.0, part) for i, part in enumerate(parts)]
+
+
 def transcribe(url, api_key, directory):
-    audio = directory/'source.audio'
-    download_audio(url,audio)
-    # 30min mono 16k PCM = 57.6 MB, so use 20min chunks (<50MB).
-    subprocess.run(['ffmpeg','-v','error','-nostdin','-i',str(audio),'-map','0:a:0','-ac','1','-ar','16000',
-                    '-c:a','pcm_s16le','-f','segment','-segment_time','1200',str(directory/'part-%04d.wav')],check=True,
-                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=900)
+    audio = directory / 'source.audio'
+    download_audio(url, audio)
+    segments = segment_audio(audio, directory)
+    if not segments:
+        raise ValueError('No audio chunks generated')
     texts = []
-    for index, part in enumerate(sorted(directory.glob('part-*.wav')), 1):
+    for index, (start_sec, part) in enumerate(segments, 1):
         print(f'ASR: submitting chunk {index}, bytes={part.stat().st_size}', flush=True)
         with part.open('rb') as f:
-            response = requests.post('https://api.siliconflow.cn/v1/audio/transcriptions',
-                headers={'Authorization':'Bearer '+api_key},data={'model':'FunAudioLLM/SenseVoiceSmall'},
-                files={'file':(part.name,f,'audio/wav')},timeout=(20,600))
+            response = requests.post(
+                'https://api.siliconflow.cn/v1/audio/transcriptions',
+                headers={'Authorization': 'Bearer ' + api_key},
+                data={'model': 'FunAudioLLM/SenseVoiceSmall'},
+                files={'file': (part.name, f, 'audio/wav')},
+                timeout=(20, 600),
+            )
         check_response(response, f'siliconflow_transcription chunk={index}')
-        text = response.json().get('text','').strip()
-        if not text:
-            raise ValueError('ASR returned empty text')
-        texts.append(text)
+        text = response.json().get('text', '').strip()
+        if text:
+            texts.append(f'{format_timestamp(start_sec)} {text}')
     if not texts:
-        raise ValueError('No audio chunks generated')
+        raise ValueError('ASR returned empty text')
     return '\n\n'.join(texts)
 
 
@@ -731,7 +807,10 @@ def run_ai(notion, synced):
                             isinstance(fallback_error, AudioTemporarilyUnavailable)) else AudioUnavailable
                         raise error_cls(f'方案A失败({safe_error(primary_error)}); 方案B兜底失败({safe_error(fallback_error)})') from fallback_error
                 stage = 'save_transcript'
-                notion.section(page['id'],'Apple Podcasts · 逐字稿',transcript)
+                if a.get('url'):
+                    notion.section(page['id'], 'Apple Podcasts · 逐字稿', transcript, episode_url=a['url'])
+                else:
+                    notion.section(page['id'], 'Apple Podcasts · 逐字稿', transcript)
                 set_state(notion,page['id'],'已转写',extra={'转写指纹':prop('rich_text',fingerprint)})
                 transcript_done=True
             if llm_key:
