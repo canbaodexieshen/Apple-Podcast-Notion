@@ -109,4 +109,85 @@ class WorkflowBoundaryTests(unittest.TestCase):
             self.assertNotIn('check_only',source);self.assertNotIn('skip_ai',source)
 
 
+class AudioFallbackAndRetryTests(unittest.TestCase):
+    @patch('sync.requests.get')
+    def test_plan_a_rotates_user_agent_on_403_and_never_sends_credentials(self, get):
+        from unittest.mock import MagicMock
+        import tempfile
+        denied = MagicMock(ok=False, status_code=403, url='https://podcast.xmcdn.com/a.m4a', headers={})
+        denied.__enter__.return_value = denied
+        ok = MagicMock(ok=True, status_code=200)
+        ok.__enter__.return_value = ok
+        ok.iter_content.return_value = [b'audio-bytes']
+        get.side_effect = [denied, ok]
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / 'a.audio'
+            sync.download_audio('https://podcast.xmcdn.com/a.m4a', target)
+            self.assertEqual(target.read_bytes(), b'audio-bytes')
+        self.assertEqual(get.call_count, 2)
+        first_ua = get.call_args_list[0].kwargs['headers']['User-Agent']
+        second_ua = get.call_args_list[1].kwargs['headers']['User-Agent']
+        self.assertIn('AppleCoreMedia', first_ua)
+        self.assertNotEqual(first_ua, second_ua)
+        for call in get.call_args_list:
+            self.assertNotIn('Authorization', call.kwargs.get('headers', {}))
+
+    @patch.dict('os.environ', {'SILICONFLOW_API_KEY': 'a', 'DEEPSEEK_API_KEY': '', 'AI_MAX_EPISODES': '2'})
+    @patch('audio_fallback.resolve_xiaoyuzhou_audio', return_value=('https://media.xyzcdn.net/ep.m4a', ''))
+    @patch('sync.transcribe')
+    def test_plan_b_recovers_after_plan_a_fails(self, transcribe, resolve):
+        transcribe.side_effect = [sync.AudioUnavailable('audio_download: HTTP 403, host=podcast.xmcdn.com'), '兜底逐字稿']
+        n = Mock()
+        row = {'id': '1', 'attributes': {'assetUrl': 'https://podcast.xmcdn.com/a.m4a', 'name': '测试单集'}}
+        self.assertEqual(sync.run_ai(n, [(page(), row)]), 0)
+        self.assertEqual(transcribe.call_count, 2)
+        self.assertEqual(transcribe.call_args_list[1].args[0], 'https://media.xyzcdn.net/ep.m4a')
+        self.assertEqual(n._last_ai_stats, {'used': 1, 'blocked': 0, 'failures': 0})
+
+    @patch.dict('os.environ', {'SILICONFLOW_API_KEY': 'a', 'DEEPSEEK_API_KEY': 'b', 'AI_MAX_EPISODES': '2'})
+    @patch('audio_fallback.resolve_xiaoyuzhou_audio', return_value=(None, '未配置小宇宙节目映射'))
+    @patch('sync.deepseek', return_value='# 总结\n## 分支\n### 细节')
+    @patch('sync.transcribe')
+    def test_plan_b_failure_processes_all_episodes_then_reports_blocked(self, transcribe, deepseek, resolve):
+        import process_ai
+        transcribe.side_effect = [sync.AudioUnavailable('audio_download: HTTP 403, host=podcast.xmcdn.com'), '正常逐字稿']
+        n = Mock()
+        p1 = {'id': 'p1', 'properties': {'Eid': {'type': 'rich_text', 'rich_text': sync.rich('apple:1')},
+              '音频': {'type': 'rich_text', 'rich_text': sync.rich('https://podcast.xmcdn.com/1.m4a')},
+              '标题': {'type': 'title', 'title': sync.rich('受限单集')}}}
+        p2 = {'id': 'p2', 'properties': {'Eid': {'type': 'rich_text', 'rich_text': sync.rich('apple:2')},
+              '音频': {'type': 'rich_text', 'rich_text': sync.rich('https://example.com/2.m4a')},
+              '标题': {'type': 'title', 'title': sync.rich('正常单集')}}}
+        n.index.return_value = {'apple:1': p1, 'apple:2': p2}
+        with patch('process_ai.Notion', return_value=n), patch('sys.argv', ['process_ai.py']):
+            with self.assertRaisesRegex(RuntimeError, '1 audio unavailable after Plan A & B'):
+                process_ai.main()
+        # Both episodes were processed before reporting error at the end.
+        self.assertEqual(transcribe.call_count, 2)
+        self.assertEqual(n._last_ai_stats['blocked'], 1)
+        self.assertEqual(n._last_ai_stats['used'], 1)
+        states = [c.args[2]['properties']['AI状态']['status']['name'] for c in n.call.call_args_list]
+        errors = [sync.text_value({'properties': c.args[2]['properties']}, 'AI错误') for c in n.call.call_args_list]
+        self.assertIn('下载失败', states)
+        self.assertIn('已完成', states)
+        self.assertTrue(any('方案A失败' in e and '方案B兜底' in e for e in errors))
+
+    def test_xiaoyuzhou_episode_matcher_checks_title_and_duration(self):
+        import audio_fallback
+        candidates = [
+            {'title': '咖啡豆｜驾校纷纷降价招生，为何等不来更多学员？', 'duration': 900,
+             'enclosure': {'url': 'https://media.xyzcdn.net/correct.m4a'}},
+            {'title': '完全无关的单集', 'duration': 900,
+             'enclosure': {'url': 'https://media.xyzcdn.net/wrong.m4a'}},
+        ]
+        self.assertEqual(
+            audio_fallback.match_episode('咖啡豆｜驾校纷纷降价招生，为何等不来更多学员？', 910, candidates),
+            'https://media.xyzcdn.net/correct.m4a',
+        )
+        # Duration mismatch (>10% and >60s) must be rejected to prevent wrong audio.
+        self.assertIsNone(
+            audio_fallback.match_episode('咖啡豆｜驾校纷纷降价招生，为何等不来更多学员？', 3600, candidates)
+        )
+
+
 if __name__=='__main__':unittest.main()

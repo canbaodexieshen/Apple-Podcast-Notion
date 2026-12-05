@@ -144,6 +144,29 @@ class LibraryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Additional notes'):
                 lib.ensure_plain_outline(n,'root',diagram,'总结',nodes)
         call.assert_not_called()
+    def test_regenerated_outline_replaces_old_headings_and_preserves_personal_notes(self):
+        n=MemoryNotion()
+        diagram=n.add('root',{'type':'heading_2','heading_2':{'rich_text':rich('脑图'),'is_toggleable':True}})
+        old_outline='# 总结\n## 旧分支\n### 旧要点'
+        new_outline='# 总结\n## 新分支\n### 新要点'
+        _,old_nodes=lib.outline_tree(old_outline)
+        lib.ensure_plain_outline(n,'root',diagram,'总结',old_nodes)
+        n.add('root',presentation.text_block('我的个人笔记'))
+        _,new_nodes=lib.outline_tree(new_outline)
+        lib.ensure_plain_outline(n,'root',diagram,'总结',new_nodes,previous_outline=old_outline)
+        self.assertEqual([presentation.plain(b) for b in n.contents['root']],['脑图','总结','新分支','新要点','我的个人笔记'])
+    def test_partial_collision_after_prior_failed_html_update_recovers_cleanly(self):
+        n=MemoryNotion()
+        diagram=n.add('root',{'type':'heading_2','heading_2':{'rich_text':rich('脑图'),'is_toggleable':True}})
+        # Simulate a prior failed run where HTML was replaced but old headings remain with one colliding heading.
+        n.add('root',{'type':'heading_2','heading_2':{'rich_text':rich('旧独有分支'),'is_toggleable':False}})
+        n.add('root',{'type':'heading_1','heading_1':{'rich_text':rich('总结'),'is_toggleable':False}})
+        n.add('root',presentation.text_block('我的个人笔记'))
+        _,new_nodes=lib.outline_tree('# 总结\n## 新分支\n### 新要点')
+        lib.ensure_plain_outline(n,'root',diagram,'总结',new_nodes)
+        texts=[presentation.plain(b) for b in n.contents['root']]
+        self.assertEqual(texts[:4],['脑图','总结','新分支','新要点'])
+        self.assertIn('我的个人笔记',texts)
 
 
 class RealRendererTests(unittest.TestCase):

@@ -92,13 +92,20 @@ def ordinary_heading(block,node):
             not block[kind].get('is_toggleable') and not block.get('has_children'))
 
 
-def ensure_plain_outline(notion,page,diagram,title,nodes):
+def ensure_plain_outline(notion,page,diagram,title,nodes,previous_outline=''):
     """Preserve ordinary headings and notes; migrate only verified generated content."""
     from collections import Counter
     from presentation import children, plain
     desired=flat_outline(title,nodes)
     expected=[(heading_kind(node),node['label']) for node in desired]
-    known=set(expected)
+    prev_expected=[]
+    if previous_outline:
+        try:
+            prev_title,prev_nodes=outline_tree(previous_outline)
+            prev_expected=[(heading_kind(node),node['label']) for node in flat_outline(prev_title,prev_nodes)]
+        except ValueError:
+            prev_expected=[]
+    known=set(expected)|set(prev_expected)
     roots=children(notion,page)
     start=next(i+1 for i,b in enumerate(roots) if b['id']==diagram['id'])
     prefix=[]
@@ -118,11 +125,9 @@ def ensure_plain_outline(notion,page,diagram,title,nodes):
             for child in children(notion,block['id']):result+=tokens(child)
         return result
     original=[item for block in old for item in tokens(block)]
-    if len(prefix)==len(desired):
-        if Counter(original)-Counter(expected):
-            raise ValueError('Unmatched heading content; originals preserved')
-    elif original and original not in (expected,expected[len(prefix):]):
-        raise ValueError('Generated heading text differs from HTML; originals preserved')
+    allowed=Counter(expected)+Counter(prev_expected)
+    if original and Counter(original)-allowed:
+        raise ValueError('Unmatched heading content; originals preserved')
     cursor=prefix[-1]['id'] if prefix else diagram['id']
     canonical=list(prefix)
     for offset in range(len(prefix),len(desired),100):
@@ -157,7 +162,7 @@ def retire_markdown_property(notion):
 
 
 def publish(notion,episode,outline,html_block=None):
-    from presentation import markup, upload_html, children, plain, replace_tab
+    from presentation import markup, upload_html, children, plain, replace_tab, library_outline
     from render_mindmap import screenshot
     title,nodes=outline_tree(outline)
     content_hash=hashlib.sha256(('library-v3-plain-headings|'+outline).encode()).hexdigest()
@@ -176,6 +181,12 @@ def publish(notion,episode,outline,html_block=None):
     notion._map_records[episode.replace('-','')]=record
     old=children(notion,record['id'])
     diagram=next((b for b in old if b['type']=='heading_2' and plain(b)=='脑图'),None)
+    previous_outline=''
+    if diagram is not None and (html_block or text_value(record,'内容指纹')!=content_hash):
+        try:
+            previous_outline=library_outline(notion,record)
+        except Exception:
+            previous_outline=''
     if diagram is None:
         block=html_block or upload_html(notion,outline)
         diagram=notion.call('PATCH','blocks/'+record['id']+'/children',{'children':[{
@@ -185,7 +196,7 @@ def publish(notion,episode,outline,html_block=None):
         replace_tab(notion,diagram,[html_block])
     elif text_value(record,'内容指纹')!=content_hash:
         replace_tab(notion,diagram,[upload_html(notion,outline)])
-    ensure_plain_outline(notion,record['id'],diagram,title,nodes)
+    ensure_plain_outline(notion,record['id'],diagram,title,nodes,previous_outline=previous_outline)
     record=notion.call('PATCH','pages/'+record['id'],{'properties':{'内容指纹':prop('rich_text',content_hash)}})
     notion._map_records[episode.replace('-','')]=record
     print(f'Mindmap library: {bounds["nodes"]} expanded nodes, {bounds["width"]}x{bounds["height"]} PNG saved',flush=True)

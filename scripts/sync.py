@@ -450,32 +450,43 @@ def finalize_metadata(notion):
     fill_all_author_icons(notion)
 
 
+AUDIO_HEADERS = (
+    {'User-Agent': 'AppleCoreMedia/1.0.0.21E236 (iPhone; U; CPU OS 17_4 like Mac OS X; zh_cn)', 'Accept': '*/*'},
+    {'User-Agent': 'Podcasts/1700.1 CFNetwork/1494.0.7 Darwin/23.4.0', 'Accept': '*/*'},
+    {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': '*/*'},
+)
+
+
 def download_audio(url, audio):
     parts = urlsplit(url)
     if parts.scheme != 'https' or not parts.hostname:
         raise ValueError('Audio requires HTTPS')
-    for attempt in range(2):
-        try:
-            # Session credentials are never forwarded to an audio host.
-            with requests.get(url,stream=True,timeout=(15,120)) as response:
-                if response.status_code in (429,500,502,503,504):
-                    raise AudioTemporarilyUnavailable(f'audio_download: HTTP {response.status_code}, host={parts.hostname}')
-                check_response(response, 'audio_download')
-                size = 0
-                with audio.open('wb') as f:
-                    for chunk in response.iter_content(1024*256):
-                        size += len(chunk)
-                        if size > 512*1024*1024:
-                            raise ValueError('Audio exceeds 512 MiB download safety limit')
-                        f.write(chunk)
-            return
-        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as error:
-            transient=AudioTemporarilyUnavailable(f'audio_download: {type(error).__name__}, host={parts.hostname}')
-        except AudioTemporarilyUnavailable as error:
-            transient=error
-        if attempt==1:raise transient
-        print('Audio download temporarily unavailable; retrying once before skipping',flush=True)
-        time.sleep(2)
+    for profile_index, headers in enumerate(AUDIO_HEADERS):
+        for attempt in range(2):
+            try:
+                # Session credentials are never forwarded to an audio host.
+                with requests.get(url, headers=headers, stream=True, timeout=(15, 120)) as response:
+                    if response.status_code == 403 and profile_index + 1 < len(AUDIO_HEADERS):
+                        break
+                    if response.status_code in (429, 500, 502, 503, 504):
+                        raise AudioTemporarilyUnavailable(f'audio_download: HTTP {response.status_code}, host={parts.hostname}')
+                    check_response(response, 'audio_download')
+                    size = 0
+                    with audio.open('wb') as f:
+                        for chunk in response.iter_content(1024 * 256):
+                            size += len(chunk)
+                            if size > 512 * 1024 * 1024:
+                                raise ValueError('Audio exceeds 512 MiB download safety limit')
+                            f.write(chunk)
+                return
+            except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as error:
+                transient = AudioTemporarilyUnavailable(f'audio_download: {type(error).__name__}, host={parts.hostname}')
+            except AudioTemporarilyUnavailable as error:
+                transient = error
+            if attempt == 1:
+                raise transient
+            print('Audio download temporarily unavailable; retrying once before skipping', flush=True)
+            time.sleep(2)
 
 
 def transcribe(url, api_key, directory):
@@ -660,8 +671,24 @@ def run_ai(notion, synced):
                 if not transcript:
                     raise ValueError('Saved transcript checkpoint has no readable content')
             else:
-                with tempfile.TemporaryDirectory() as temp:
-                    transcript = transcribe(a['assetUrl'],asr_key,Path(temp))
+                try:
+                    with tempfile.TemporaryDirectory() as temp:
+                        transcript = transcribe(a['assetUrl'], asr_key, Path(temp))
+                except AudioUnavailable as primary_error:
+                    from audio_fallback import resolve_xiaoyuzhou_audio
+                    fallback_url, reason = resolve_xiaoyuzhou_audio(notion, page, row)
+                    if not fallback_url:
+                        error_cls = AudioTemporarilyUnavailable if isinstance(primary_error, AudioTemporarilyUnavailable) else AudioUnavailable
+                        raise error_cls(f'方案A失败({safe_error(primary_error)}); 方案B兜底未命中({reason})') from primary_error
+                    print(f'Audio fallback (Plan B / Xiaoyuzhou): episode {row["id"]} using host={urlsplit(fallback_url).hostname}', flush=True)
+                    try:
+                        with tempfile.TemporaryDirectory() as temp:
+                            transcript = transcribe(fallback_url, asr_key, Path(temp))
+                    except AudioUnavailable as fallback_error:
+                        error_cls = AudioTemporarilyUnavailable if (
+                            isinstance(primary_error, AudioTemporarilyUnavailable) and
+                            isinstance(fallback_error, AudioTemporarilyUnavailable)) else AudioUnavailable
+                        raise error_cls(f'方案A失败({safe_error(primary_error)}); 方案B兜底失败({safe_error(fallback_error)})') from fallback_error
                 stage = 'save_transcript'
                 notion.section(page['id'],'Apple Podcasts · 逐字稿',transcript)
                 set_state(notion,page['id'],'已转写',extra={'转写指纹':prop('rich_text',fingerprint)})
@@ -687,6 +714,11 @@ def run_ai(notion, synced):
             print('AI failed for episode '+row['id']+': '+message,flush=True)
             set_state(notion,page['id'],'已转写' if transcript_done else '待处理',message)
     print(f'AI: {used} processed, {blocked} audio unavailable (skipped with warning), {failures} failed')
+    if notion is not None:
+        try:
+            notion._last_ai_stats = {'used': used, 'blocked': blocked, 'failures': failures}
+        except AttributeError:
+            pass
     return failures
 
 

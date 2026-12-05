@@ -12,7 +12,13 @@ def main():
     synced=[(page,{'id':text_value(page,'Eid').removeprefix('apple:'),
         'attributes':{'assetUrl':text_value(page,'音频'),'name':text_value(page,'标题')}}) for page in pages]
     failures=run_ai(notion,synced)
-    if failures:raise RuntimeError(f'{failures} AI tasks failed; saved transcripts can resume')
+    blocked=getattr(notion,'_last_ai_stats',{}).get('blocked',0)
+    if failures and blocked:
+        raise RuntimeError(f'{failures} AI tasks failed and {blocked} audio unavailable after Plan A & B; see AI状态 in Notion')
+    if failures:
+        raise RuntimeError(f'{failures} AI tasks failed; saved transcripts can resume')
+    if blocked:
+        raise RuntimeError(f'{blocked} audio unavailable after Plan A & B; see AI状态 in Notion')
 
 
 if __name__=='__main__':
