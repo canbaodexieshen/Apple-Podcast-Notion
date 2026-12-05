@@ -342,7 +342,7 @@ class Notion:
         if title == 'Apple Podcasts · 内容大纲':
             return  # Stored inside the Markmap HTML, not as a separate section.
         if title == 'Apple Podcasts · 思维导图':
-            return set_mindmap(self,page,content)
+            return set_mindmap(self,page,content,episode_url=episode_url)
         name=LEGACY.get(title)
         if not name:
             raise ValueError('Unknown managed section: '+title)
@@ -645,12 +645,13 @@ def deepseek(text, key):
             return answer
 
     # Keep normal podcasts single-pass (<=48k chars ≈ 2.5-3h) to avoid double token spend.
+    has_timestamps = bool(re.search(r'\[(?:\d{1,2}:)?\d{2}:\d{2}\]', text))
     chunks = [text[i:i + 48000] for i in range(0, len(text), 48000)]
     if len(chunks) > 1:
-        chunks = [
-            completion(c, '根据播客逐字稿提炼精炼中文要点，保留事实、分歧与关键数字，不补充外部知识。', (2000, 3000))
-            for c in chunks
-        ]
+        chunk_prompt = '根据播客逐字稿提炼精炼中文要点，保留事实、分歧与关键数字，不补充外部知识。'
+        if has_timestamps:
+            chunk_prompt += '保留主要主题对应的[MM:SS]时间点。'
+        chunks = [completion(c, chunk_prompt, (2000, 3000)) for c in chunks]
     source = '\n\n'.join(chunks)
     instruction = (
         '将播客内容一次整理为精炼的中文Markdown大纲。'
@@ -659,6 +660,11 @@ def deepseek(text, key):
         '每行必须是#、##、###或####加空格及简短要点标题，控制篇幅不展开长句复述，'
         '不使用代码围栏、列表符号、正文段落或开场说明；忠于原文，不编造。'
     )
+    if has_timestamps:
+        instruction += (
+            '逐字稿已带[MM:SS]时间点，请仅在每个##二级主题前标注该主题在逐字稿中真实出现的起始时间点'
+            '（如## [02:15] 主题名），三级和四级标题不加时间点，严禁编造时间点。'
+        )
     content = source
     for attempt in range(2):
         output = completion(content, instruction)
@@ -817,7 +823,10 @@ def run_ai(notion, synced):
                 stage = 'deepseek_outline'
                 outline = deepseek(transcript,llm_key)
                 stage = 'save_markmap'
-                notion.section(page['id'],'Apple Podcasts · 思维导图',outline)
+                if a.get('url'):
+                    notion.section(page['id'], 'Apple Podcasts · 思维导图', outline, episode_url=a['url'])
+                else:
+                    notion.section(page['id'], 'Apple Podcasts · 思维导图', outline)
                 set_state(notion,page['id'],'已完成',extra={'脑图指纹':prop('rich_text',map_hash)})
         except AudioUnavailable as error:
             blocked += 1

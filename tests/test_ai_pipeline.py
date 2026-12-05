@@ -301,5 +301,37 @@ class TimestampedTranscriptTests(unittest.TestCase):
         self.assertEqual([len(c.args[2]['children']) for c in appends], [100, 25])
         self.assertEqual(len(n.contents[tab['id']]), 125)
 
+    @patch('sync.requests.post')
+    def test_deepseek_requests_level2_timestamps_only_when_transcript_has_timestamps(self, post):
+        post.return_value = Mock(ok=True, json=lambda: {
+            'choices': [{'finish_reason': 'stop', 'message': {'content': '# 总结\n## [01:14] 主题\n### 要点'}}]
+        })
+        sync.deepseek('[00:00] 开场\n\n[01:14] 主题内容', 'key')
+        sys_msg_ts = post.call_args_list[0].kwargs['json']['messages'][0]['content']
+        self.assertIn('仅在每个##二级主题前标注', sys_msg_ts)
+        sync.deepseek('无时间戳的老逐字稿', 'key')
+        sys_msg_plain = post.call_args_list[1].kwargs['json']['messages'][0]['content']
+        self.assertNotIn('仅在每个##二级主题前标注', sys_msg_plain)
+
+    def test_mindmap_outline_links_timestamps_only_on_level2_headings(self):
+        import mindmap_library as lib
+        import presentation
+        from test_presentation import MemoryNotion
+        n = MemoryNotion()
+        diagram = n.add('root', {'type': 'heading_2', 'heading_2': {'rich_text': sync.rich('脑图'), 'is_toggleable': True}})
+        ep_url = 'https://podcasts.apple.com/cn/podcast/show/id1573189055?i=1000647526227'
+        outline = '# 资讯早7点\n## [02:15] 国内财经与政策\n### [02:15] 个税专项附加扣除确认启动'
+        title, nodes = lib.outline_tree(outline)
+        lib.ensure_plain_outline(n, 'root', diagram, title, nodes, episode_url=ep_url)
+        blocks = n.contents['root']
+        self.assertEqual([presentation.plain(b) for b in blocks],
+                         ['脑图', '资讯早7点', '[02:15] 国内财经与政策', '[02:15] 个税专项附加扣除确认启动'])
+        h2_runs = blocks[2]['heading_2']['rich_text']
+        self.assertEqual(h2_runs[0]['text']['content'], '[02:15]')
+        self.assertEqual(h2_runs[0]['text']['link']['url'], ep_url + '&r=135')
+        # Level 3 headings are never turned into timestamp links.
+        h3_runs = blocks[3]['heading_3']['rich_text']
+        self.assertNotIn('link', h3_runs[0]['text'])
+
 
 if __name__=='__main__':unittest.main()

@@ -92,10 +92,10 @@ def ordinary_heading(block,node):
             not block[kind].get('is_toggleable') and not block.get('has_children'))
 
 
-def ensure_plain_outline(notion,page,diagram,title,nodes,previous_outline=''):
+def ensure_plain_outline(notion,page,diagram,title,nodes,previous_outline='',episode_url=''):
     """Preserve ordinary headings and notes; migrate only verified generated content."""
     from collections import Counter
-    from presentation import children, plain
+    from presentation import children, plain, timestamped_rich_text
     desired=flat_outline(title,nodes)
     expected=[(heading_kind(node),node['label']) for node in desired]
     prev_expected=[]
@@ -134,7 +134,9 @@ def ensure_plain_outline(notion,page,diagram,title,nodes,previous_outline=''):
         batch=desired[offset:offset+100]
         result=notion.call('PATCH','blocks/'+page+'/children',{'children':[
             {'object':'block','type':heading_kind(node),heading_kind(node):{
-                'rich_text':rich(node['label']),'is_toggleable':False}} for node in batch],
+                'rich_text':(timestamped_rich_text(node['label'],episode_url)
+                             if node['level']==2 and episode_url else rich(node['label'])),
+                'is_toggleable':False}} for node in batch],
             'position':{'type':'after_block','after_block':{'id':cursor}}})['results']
         canonical.extend(result);cursor=result[-1]['id']
     # Recheck source blocks after saving the new layout; preserve concurrent notes.
@@ -161,7 +163,7 @@ def retire_markdown_property(notion):
     print('Mindmap library: 脑图Markdown removed after complete HTML recovery check',flush=True)
 
 
-def publish(notion,episode,outline,html_block=None):
+def publish(notion,episode,outline,html_block=None,episode_url=''):
     from presentation import markup, upload_html, children, plain, replace_tab, library_outline
     from render_mindmap import screenshot
     title,nodes=outline_tree(outline)
@@ -196,7 +198,7 @@ def publish(notion,episode,outline,html_block=None):
         replace_tab(notion,diagram,[html_block])
     elif text_value(record,'内容指纹')!=content_hash:
         replace_tab(notion,diagram,[upload_html(notion,outline)])
-    ensure_plain_outline(notion,record['id'],diagram,title,nodes,previous_outline=previous_outline)
+    ensure_plain_outline(notion,record['id'],diagram,title,nodes,previous_outline=previous_outline,episode_url=episode_url)
     record=notion.call('PATCH','pages/'+record['id'],{'properties':{'内容指纹':prop('rich_text',content_hash)}})
     notion._map_records[episode.replace('-','')]=record
     print(f'Mindmap library: {bounds["nodes"]} expanded nodes, {bounds["width"]}x{bounds["height"]} PNG saved',flush=True)

@@ -39,32 +39,32 @@ def timestamp_url(episode_url, seconds):
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
-def transcript_blocks(content, episode_url=''):
+def timestamped_rich_text(text, episode_url=''):
     from sync import rich
+    match = TIMESTAMP_LINE_RE.match(str(text or '').strip())
+    if not match:
+        return rich(text)
+    label = match[1]
+    hours = int(match[2] or 0)
+    minutes = int(match[3])
+    secs = int(match[4])
+    body = match[5] or ''
+    link = timestamp_url(episode_url, hours * 3600 + minutes * 60 + secs)
+    if not link:
+        return rich(text)
+    runs = [{'type': 'text', 'text': {'content': label, 'link': {'url': link}}}]
+    if body:
+        runs.append({'type': 'text', 'text': {'content': ' '}})
+        runs.extend(rich(body))
+    return runs
+
+
+def transcript_blocks(content, episode_url=''):
     paragraphs = [p.strip() for p in str(content or '').split('\n\n') if p.strip()]
     if not paragraphs:
         return [text_block(content)]
-    blocks = []
-    for paragraph in paragraphs:
-        match = TIMESTAMP_LINE_RE.match(paragraph)
-        if not match:
-            blocks.append(text_block(paragraph))
-            continue
-        label = match[1]
-        hours = int(match[2] or 0)
-        minutes = int(match[3])
-        secs = int(match[4])
-        body = match[5] or ''
-        link = timestamp_url(episode_url, hours * 3600 + minutes * 60 + secs)
-        if not link:
-            blocks.append(text_block(paragraph))
-            continue
-        runs = [{'type': 'text', 'text': {'content': label, 'link': {'url': link}}}]
-        if body:
-            runs.append({'type': 'text', 'text': {'content': ' '}})
-            runs.extend(rich(body))
-        blocks.append({'object': 'block', 'type': 'paragraph', 'paragraph': {'rich_text': runs}})
-    return blocks
+    return [{'object': 'block', 'type': 'paragraph',
+             'paragraph': {'rich_text': timestamped_rich_text(p, episode_url)}} for p in paragraphs]
 
 
 def restore_utf8_outline(value):
@@ -255,7 +255,7 @@ def legacy_outline(notion,page):
     return ''
 
 
-def set_mindmap(notion,page,outline):
+def set_mindmap(notion,page,outline,episode_url=''):
     outline=restore_utf8_outline(outline)
     fingerprint=hashlib.sha256((RENDER_VERSION+'|'+outline).encode()).hexdigest()
     # The uploaded filename tracks content without a technical caption in the UI.
@@ -268,7 +268,7 @@ def set_mindmap(notion,page,outline):
         block=upload_html(notion,outline)
         replace_brain_embed(notion,tabs['脑图'],block)
     from mindmap_library import publish
-    record=publish(notion,page,outline,block)
+    record=publish(notion,page,outline,block,episode_url=episode_url)
     tabs=tabs or migrate(notion,page)
     ensure_map_mention(notion,tabs['脑图'],record['id'])
     # Remove only known old generated outline/diagram after the Markmap saved.
