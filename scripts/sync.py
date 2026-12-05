@@ -684,8 +684,8 @@ def deepseek(text, key):
 def normalize_new_outline(markdown):
     """Convert common Markdown wrappers/lists to headings without dropping content.
 
-    Explicit heading depths are never clamped. List nesting beyond level four
-    still fails validation, rather than silently flattening model output.
+    Any heading or nested list item beyond level four is losslessly folded to
+    level four so outlines stay within 3-4 levels without wasting retry tokens.
     """
     lines=markdown.strip().lstrip('\ufeff').splitlines()
     if lines and re.fullmatch(r'(`{3,}|~{3,})(?:markdown|md)?\s*',lines[0].strip(),re.I):
@@ -701,14 +701,14 @@ def normalize_new_outline(markdown):
             continue
         heading=re.fullmatch(r'(#+)\s+(.+)',stripped)
         if heading:
-            base=len(heading[1]);stack=[];paragraph=None
+            base=min(4,len(heading[1]));stack=[];paragraph=None
             nodes.append([base,heading[2]])
             continue
         item=re.fullmatch(r'(\s*)(?:[-+*]|\d+[.)])\s+(.+)',line)
         if item and base:
             indent=len(item[1].expandtabs(4))
             while stack and indent<=stack[-1][0]:stack.pop()
-            level=(stack[-1][1] if stack else base)+1
+            level=min(4,(stack[-1][1] if stack else base)+1)
             stack.append((indent,level));paragraph=None
             nodes.append([level,item[2]])
             continue

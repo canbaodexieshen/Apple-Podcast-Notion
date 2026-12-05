@@ -45,13 +45,17 @@ class NewOutlineTests(unittest.TestCase):
         post.return_value=Mock(ok=True,json=lambda:{'choices':[{'finish_reason':'stop','message':{'content':raw}}]})
         self.assertEqual(sync.deepseek('逐字稿','key'),expected)
         self.assertEqual(post.call_count,1)
-    def test_normalization_does_not_flatten_excessive_depth_or_drop_preamble(self):
-        for raw in ('# 总结\n## 分支\n- 要点\n  - 细节\n    - 太深',
-                '# 总结\n## 分支\n### 要点\n#### 细节\n##### 太深',
-                '开场说明\n# 总结\n## 分支\n### 要点',
+    def test_normalization_folds_level_five_losslessly_and_rejects_preamble(self):
+        for raw in ('# 总结\n## 分支\n- 要点\n  - 细节\n    - 深度补充',
+                '# 总结\n## 分支\n### 要点\n#### 细节\n##### 深度补充'):
+            with self.subTest(raw=raw):
+                normalized=sync.normalize_new_outline(raw)
+                sync.validate_new_outline(normalized)
+                self.assertIn('#### 深度补充',normalized)
+        for bad in ('开场说明\n# 总结\n## 分支\n### 要点',
                 '```markdown\n# 总结\n## 分支\n### 要点'):
-            with self.subTest(raw=raw),self.assertRaises(ValueError):
-                sync.validate_new_outline(sync.normalize_new_outline(raw))
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                sync.validate_new_outline(sync.normalize_new_outline(bad))
     def test_level_four_paragraphs_and_list_continuations_are_preserved(self):
         raw='# 总结\n## 分支\n### 要点\n#### 细节\n细节补充\n\n## 另一分支\n1. 事实\n   事实续行'
         result=sync.normalize_new_outline(raw)
