@@ -211,6 +211,19 @@ class TokenBudgetAndBackfillTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs['json']['max_tokens'], 5000)
 
     @patch('sync.requests.post')
+    def test_ultra_long_podcast_over_48k_uses_25k_chunks_with_3000_5000_budget(self, post):
+        post.side_effect = [
+            Mock(ok=True, json=lambda: {'choices': [{'finish_reason': 'stop', 'message': {'content': '要点1'}}]}),
+            Mock(ok=True, json=lambda: {'choices': [{'finish_reason': 'stop', 'message': {'content': '要点2'}}]}),
+            Mock(ok=True, json=lambda: {'choices': [{'finish_reason': 'stop', 'message': {'content': '要点3'}}]}),
+            Mock(ok=True, json=lambda: {'choices': [{'finish_reason': 'stop', 'message': {'content': '# 总结\n## 分支\n### 事实'}}]}),
+        ]
+        sync.deepseek('字' * 55000, 'key')
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual([c.kwargs['json']['max_tokens'] for c in post.call_args_list[:3]], [3000, 3000, 3000])
+        self.assertEqual(post.call_args_list[3].kwargs['json']['max_tokens'], 5000)
+
+    @patch('sync.requests.post')
     def test_format_correction_does_not_resend_full_transcript(self, post):
         def resp(text):
             return Mock(ok=True, json=lambda: {'choices': [{'finish_reason': 'stop', 'message': {'content': text}}]})

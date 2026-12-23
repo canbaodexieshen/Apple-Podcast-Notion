@@ -646,12 +646,14 @@ def deepseek(text, key):
 
     # Keep normal podcasts single-pass (<=48k chars ≈ 2.5-3h) to avoid double token spend.
     has_timestamps = bool(re.search(r'\[(?:\d{1,2}:)?\d{2}:\d{2}\]', text))
-    chunks = [text[i:i + 48000] for i in range(0, len(text), 48000)]
-    if len(chunks) > 1:
-        chunk_prompt = '根据播客逐字稿提炼精炼中文要点，保留事实、分歧与关键数字，不补充外部知识。'
+    if len(text) > 48000:
+        chunks = [text[i:i + 25000] for i in range(0, len(text), 25000)]
+        chunk_prompt = '根据播客逐字稿高度浓缩中文要点，控制在1000字以内，保留核心论点、分歧与关键数字，不补充外部知识。'
         if has_timestamps:
             chunk_prompt += '保留主要主题对应的[MM:SS]时间点。'
-        chunks = [completion(c, chunk_prompt, (2000, 3000)) for c in chunks]
+        chunks = [completion(c, chunk_prompt, (3000, 5000)) for c in chunks]
+    else:
+        chunks = [text]
     source = '\n\n'.join(chunks)
     instruction = (
         '将播客内容一次整理为精炼的中文Markdown大纲。'
